@@ -1,53 +1,166 @@
-# NL2Report
+<h1 align="center">NL2Report</h1>
 
-NL2Report is a multi-agent NL-to-SQL evaluation workbench. It converts natural language analytical questions into SQL, retrieves the relevant schema context, executes the query on the correct database engine, compares the result with gold SQL when available, and displays the outputs in a Streamlit UI.
+<p align="center">
+  <b>A multi-agent natural-language-to-SQL evaluation workbench</b><br/>
+  Turns analytical questions into SQL, runs them on the right engine, and scores the answers — across four benchmarks and three model backends.
+</p>
 
-The current supported model backends are:
+<p align="center">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white">
+  <img alt="DuckDB" src="https://img.shields.io/badge/DuckDB-FFF000?style=flat-square&logo=duckdb&logoColor=black">
+  <img alt="Streamlit" src="https://img.shields.io/badge/Streamlit-FF4B4B?style=flat-square&logo=streamlit&logoColor=white">
+  <img alt="OpenAI" src="https://img.shields.io/badge/GPT--4o-412991?style=flat-square&logo=openai&logoColor=white">
+  <img alt="Claude" src="https://img.shields.io/badge/Claude-191919?style=flat-square&logo=anthropic&logoColor=white">
+  <img alt="Ollama" src="https://img.shields.io/badge/Ollama-000000?style=flat-square&logo=ollama&logoColor=white">
+</p>
 
-- `openai` — GPT-4o, usually run with `--openai-mode api`
-- `anthropic` — Claude-compatible model through API mode, usually run with `--anthropic-mode api`
-- `ollama` — local model, default `llama3.1:8b`
+---
 
-## Project Layout
+## Overview
+
+NL2Report converts natural-language analytical questions into executable SQL, retrieves the relevant schema context, runs the query against the correct database engine, compares the result to gold SQL where available, and surfaces everything in a Streamlit UI.
+
+It is built as an **evaluation workbench** rather than a demo: every component is swappable, every run is resumable, and every answer is scored twice — once by deterministic execution comparison and once by an LLM judge.
+
+**Model backends:** `openai` (GPT-4o) · `anthropic` (Claude) · `goapi` (Claude via OpenAI-compatible endpoint) · `ollama` (local, default `llama3.1:8b`)
+
+**Benchmarks:** BIRD · TPC-H · M5 · BEAVER
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Q[Natural-language question] --> P[Planning Agent]
+    P -->|sub-questions| V[Vector Filter]
+    SC[(Schema vectors)] --> V
+    V -->|top-K tables| M[Model backend<br/>GPT-4o · Claude · Ollama]
+    M -->|generated SQL| C[Single-grain compiler<br/>validate / repair]
+    C --> E{Engine router}
+    E -->|duckdb| D[(DuckDB)]
+    E -->|sqlite| S[(SQLite)]
+    D --> R[Result set]
+    S --> R
+    R --> EV[Evaluation layer]
+    G[(Gold SQL)] --> EV
+    EV --> EA[Execution accuracy]
+    EV --> LJ[LLM judge]
+    EA --> UI[Streamlit UI]
+    LJ --> UI
+```
+
+**The flow:** a question is optionally decomposed into sub-tasks, the schema is trimmed to the top-K relevant tables, the model generates SQL, the compiler validates it as read-only, the engine router executes it on DuckDB or SQLite, and the evaluation layer scores the result against gold SQL and an LLM judge.
+
+---
+
+## My Contributions
+
+> I worked on this project as part of a four-person team. Much of my work was **pair-programmed with [@ThejaEadadhala](https://github.com/ThejaEadadhala)**, written collaboratively and pushed from his machine, so the commit graph does not reflect the split of the work. The components below are the ones I built or co-built.
+
+### Evaluation pipeline
+
+The scoring layer that turns raw model output into comparable numbers.
+
+- **Batch evaluation** (`pipeline/batch_eval.py`) — resumable runs over a full question set, so a crashed or rate-limited run resumes instead of restarting. Writes per-question detail and roll-up summaries.
+- **Execution accuracy** (`evaluation/sql_evaluator.py`) — compares the generated query's result set against gold SQL, with near-miss detection for answers that are structurally right but differ in ordering or column shape.
+- **LLM-as-judge** (`evaluation/report_evaluator.py`, `evaluation/run_eval.py`) — a second scoring pass where GPT-4o grades each answer `correct` / `partially correct` / `incorrect`, catching semantically-correct queries that exact comparison marks wrong.
+
+Dual scoring matters because execution accuracy alone is misleading — on the M5 compound set, execution accuracy was **52%** while the judge scored **67.5%** correctness, and the gap is almost entirely queries that were right but shaped differently from gold.
+
+### Schema retrieval — `pipeline/vector_filter.py`
+
+Large benchmarks break naive prompting: BEAVER databases carry **97–175 tables**, far more schema than fits usefully in a prompt.
+
+This module applies pre-computed schema vectors to select the **top-K most relevant tables** per question (default K=25) using hash-based embeddings with TF-IDF-style term weighting — no embedding API call, no external vector service, deterministic across runs. It degrades to a no-op when no vector file exists for a dataset, so small-schema benchmarks run unchanged.
+
+### Execution engines — `engines/`
+
+The pluggable layer that runs generated SQL safely.
+
+- **`base_engine.py`** — the abstract interface plus `validate_read_only()`, which rejects anything that isn't a single `SELECT` or `WITH`. Blocks `DROP`, `DELETE`, `INSERT`, `ATTACH`, `PRAGMA` and friends, and refuses stacked statements. This is the guardrail that makes it safe to execute LLM-generated SQL at all.
+- **`duckdb_engine.py`** — DuckDB execution with dataset-driven path resolution from `config/engine_config.json`, falling back to `.sqlite` when a `.duckdb` file hasn't been built yet.
+- **`sqlite_engine.py`** — the SQLite counterpart.
+
+Engine selection is config-driven, so adding a dataset is a JSON entry rather than a code change.
+
+### M5 dataset pipeline — `scripts/generate_m5_duckdb.py`, `scripts/generate_m5_schema.py`
+
+The M5 retail-forecasting benchmark ships as raw CSVs, not a queryable database. These two scripts build the benchmark:
+
+- **`generate_m5_duckdb.py`** — loads the raw M5 data into a DuckDB database the engine layer can query directly.
+- **`generate_m5_schema.py`** — introspects the built database and emits `m5_schema.json` in exactly the shape `base_model.format_schema()` expects: tables, row counts, typed columns with primary-key flags, foreign-key edges, and hand-written human-readable column descriptions (which measurably improve generation quality — the model needs to know that `id` means `HOBBIES_1_001_CA_1_validation`).
+
+### M5 evaluation track — [PR #4](https://github.com/ThejaEadadhala/NL2Report/pull/4) *(merged upstream)*
+
+My largest single merged contribution — 4,805 additions:
+
+- **`models/goapi_model.py`** — a Claude backend over GoAPI's OpenAI-compatible endpoint, implementing `_generate()`. Without it `BaseModel` raised `NotImplementedError`, `PlanningAgent` silently swallowed the exception, and **planning never fired at all** — the agent appeared to work while doing nothing. Diagnosing that silent failure was the substance of the fix.
+- **Planning Agent integration** (`pipeline/run_analysis.py`) — wiring the decomposition step into the main pipeline.
+- **DuckDB evaluation fixes** for the M5 engine path.
+- **The full M5 result set** — 100-question compound and standard runs, execution-accuracy and LLM-judge outputs, and master summaries.
+
+---
+
+## Benchmark results
+
+M5 retail-forecasting benchmark, Claude Sonnet via GoAPI, DuckDB engine, GPT-4o as judge — 100 questions per run:
+
+| Run | Execution accuracy | Valid SQL | Near-miss | Judge correctness | Avg time/question |
+|---|---|---|---|---|---|
+| **M5 standard** | 68.0% | 98.0% | 10.0% | **72.7%** | 2.6 s |
+| **M5 compound** *(Planning Agent active)* | 52.0% | 92.0% | 31.0% | **67.5%** | 10.3 s |
+
+The compound set deliberately uses multi-goal questions that require decomposition. Lower execution accuracy with a high near-miss rate is the expected signature: the model gets the analysis right but returns it in a different shape than gold SQL.
+
+---
+
+## Project layout
 
 ```text
 pipeline/
-  run_analysis.py          # Single-question pipeline
-  batch_eval.py            # Resumable batch evaluation and automatic LLM judging
-  planning_agent.py        # Conservative analytical sub-task planning
-  vector_filter.py         # Hash-based schema retrieval for large schemas
-  single_grain_compiler.py # Lightweight SQL compiler/validator layer
+  run_analysis.py           # single-question pipeline
+  batch_eval.py             # resumable batch evaluation + automatic LLM judging
+  planning_agent.py         # analytical sub-task decomposition
+  vector_filter.py          # hash-based schema retrieval for large schemas
+  single_grain_compiler.py  # SQL validation / repair layer
 
 models/
-  base_model.py            # Shared model interface and schema formatter
-  openai_model.py          # OpenAI / OpenAI-compatible API backend
-  anthropic_model.py       # Anthropic SDK or OpenAI-compatible API backend
-  ollama_model.py          # Local Ollama backend
+  base_model.py             # shared interface + schema formatter
+  openai_model.py           # GPT-4o
+  anthropic_model.py        # Claude via Anthropic SDK or compatible API
+  goapi_model.py            # Claude via GoAPI OpenAI-compatible endpoint
+  ollama_model.py           # local models
+  prompts.py
 
 engines/
-  sqlite_engine.py         # SQLite execution
-  duckdb_engine.py         # DuckDB execution
+  base_engine.py            # abstract interface + read-only SQL guard
+  duckdb_engine.py
+  sqlite_engine.py
+
+evaluation/
+  sql_evaluator.py          # execution-accuracy comparison
+  report_evaluator.py       # LLM-judge scoring
+  run_eval.py               # evaluation entry point
 
 scripts/
+  generate_m5_duckdb.py     # build M5 DuckDB from raw CSVs
+  generate_m5_schema.py     # emit M5 schema JSON
+  generate_tpch_duckdb.py   # TPC-H equivalents
+  generate_schema_vectors.py
   extract_schema.py
   extract_beaver_schema.py
-  generate_schema_vectors.py
-  generate_tpch_duckdb.py
-  generate_tpch_schema.py
-  generate_m5_duckdb.py
-  generate_m5_schema.py
-  import_beaver_mysql.sh
 
 ui/
-  app.py                   # Streamlit evaluation UI
+  app.py                    # Streamlit evaluation UI
 
 config/
-  engine_config.json       # Dataset-to-engine configuration
+  engine_config.json        # dataset → engine mapping
 ```
 
-## Setup
+---
 
-Create and activate a Python environment, then install dependencies:
+## Setup
 
 ```bash
 python3 -m venv venv
@@ -55,287 +168,44 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-For Ollama:
+Set the API key for whichever backend you're using:
+
+```bash
+export OPENAI_API_KEY=...      # openai
+export ANTHROPIC_API_KEY=...   # anthropic
+export GOAPI_KEY=...           # goapi
+```
+
+For local inference, install [Ollama](https://ollama.com) and pull a model:
 
 ```bash
 ollama pull llama3.1:8b
 ```
 
-For BEAVER, install MySQL 8.0 and keep it running on the configured host and port.
-
-## Environment
-
-Create a `.env` file in the project root. Use only the keys you need.
-
-```env
-# OpenAI standard library mode
-OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-4o
-
-# OpenAI-compatible API mode for OpenAI runs
-GOAPI_API_KEY=sk-...
-GOAPI_BASE_URL=https://goapi.gptnb.ai/v1
-GOAPI_MODEL=gpt-4o
-
-# Anthropic standard library mode
-ANTHROPIC_LIBRARY_API_KEY=sk-ant-...
-ANTHROPIC_LIBRARY_MODEL=claude-sonnet-4-6
-
-# Anthropic API mode through an OpenAI-compatible endpoint
-ANTHROPIC_API_KEY=sk-...
-ANTHROPIC_BASE_URL=https://goapi.gptnb.ai/v1
-ANTHROPIC_MODEL=claude-sonnet-4-6
-ANTHROPIC_API_MODEL=claude-sonnet-4-6
-
-# Optional shared OpenAI-compatible aliases
-GPTNB_API_KEY=sk-...
-GPTNB_BASE_URL=https://goapi.gptnb.ai/v1
-GPTNB_MODEL=gpt-4o
-
-# BEAVER MySQL
-MYSQL_USER=root
-MYSQL_PASSWORD=yourpassword
-MYSQL_HOST=127.0.0.1
-MYSQL_PORT=3306
-```
-
-Mode behavior:
-
-- `--openai-mode api` uses `GOAPI_API_KEY` or `GPTNB_API_KEY`, plus `GOAPI_MODEL` / `GPTNB_MODEL`.
-- `--openai-mode library` uses `OPENAI_API_KEY`.
-- `--anthropic-mode api` uses `ANTHROPIC_API_KEY`, `GOAPI_API_KEY`, or `GPTNB_API_KEY` with an OpenAI-compatible endpoint.
-- `--anthropic-mode library` uses the Anthropic SDK with `ANTHROPIC_LIBRARY_API_KEY` or `ANTHROPIC_API_KEY`.
-
-## Datasets
-
-The project uses four datasets:
-
-- `beaver` — MySQL enterprise schemas: `dw`, `nova`, `neutron`
-- `bird` — SQLite benchmark databases
-- `tpch` — DuckDB analytical benchmark
-- `m5` — DuckDB retail/forecasting dataset
-
-### BEAVER
-
-Place BEAVER SQL dumps in:
-
-```text
-datasets/beaver/databases/
-```
-
-Import them:
+### Running
 
 ```bash
-bash scripts/import_beaver_mysql.sh
-```
+# single question
+python pipeline/run_analysis.py --dataset m5 --model goapi
 
-Regenerate schemas and schema vectors when needed:
+# full benchmark run, resumable
+python pipeline/batch_eval.py --dataset m5 --model goapi --engine duckdb
 
-```bash
-python3 scripts/extract_beaver_schema.py
-python3 scripts/generate_schema_vectors.py --dataset beaver
-```
-
-### BIRD
-
-Place BIRD databases and metadata under:
-
-```text
-datasets/bird/databases/dev/<db_name>/<db_name>.sqlite
-datasets/bird/databases/train/<db_name>/<db_name>.sqlite
-datasets/bird/dev.json
-datasets/bird/train.json
-```
-
-Extract schemas:
-
-```bash
-python3 scripts/extract_schema.py --dataset bird --split dev
-python3 scripts/extract_schema.py --dataset bird --split train
-```
-
-### TPC-H
-
-Generate DuckDB data and schema:
-
-```bash
-python3 scripts/generate_tpch_duckdb.py
-python3 scripts/generate_tpch_schema.py
-```
-
-### M5
-
-Place the M5 CSV files in `datasets/m5/`, then generate DuckDB data and schema:
-
-```bash
-python3 scripts/generate_m5_duckdb.py
-python3 scripts/generate_m5_schema.py
-```
-
-## Engine Configuration
-
-Execution engines are selected from `config/engine_config.json`.
-
-Current behavior:
-
-- BEAVER uses MySQL from its schema metadata.
-- BIRD uses SQLite.
-- TPC-H uses DuckDB.
-- M5 uses DuckDB.
-
-The UI and batch evaluator both use this configuration.
-
-## Running A Single Question
-
-OpenAI API mode:
-
-```bash
-python3 pipeline/run_analysis.py \
-  --question "What is the total revenue by order quarter?" \
-  --dataset tpch \
-  --db tpch \
-  --model openai \
-  --openai-mode api
-```
-
-Anthropic API mode:
-
-```bash
-python3 pipeline/run_analysis.py \
-  --question "For each network, show its number of ports." \
-  --dataset beaver \
-  --db neutron \
-  --model anthropic \
-  --anthropic-mode api
-```
-
-Ollama local mode:
-
-```bash
-python3 pipeline/run_analysis.py \
-  --question "How many schools are in Alameda county?" \
-  --dataset bird \
-  --db california_schools \
-  --split dev \
-  --model ollama
-```
-
-## Running Batch Evaluation
-
-`pipeline/batch_eval.py` saves after every question and resumes automatically if interrupted. It also runs the LLM judge unless `--skip-judge` is passed.
-
-OpenAI API mode:
-
-```bash
-python3 pipeline/batch_eval.py \
-  --dataset beaver \
-  --model openai \
-  --openai-mode api \
-  --questions datasets/beaver/dw_questions.json
-```
-
-Anthropic API mode:
-
-```bash
-python3 pipeline/batch_eval.py \
-  --dataset beaver \
-  --model anthropic \
-  --anthropic-mode api \
-  --questions datasets/beaver/neutron_questions.json
-```
-
-Ollama local mode:
-
-```bash
-python3 pipeline/batch_eval.py \
-  --dataset tpch \
-  --model ollama \
-  --questions datasets/tpch/tpch_questions.json
-```
-
-Custom output path:
-
-```bash
-python3 pipeline/batch_eval.py \
-  --dataset m5 \
-  --model openai \
-  --openai-mode api \
-  --questions datasets/m5/questions.json \
-  --output results/m5_openai_results.json
-```
-
-The judge follows the selected model by default. For example, `--model anthropic --anthropic-mode api` uses Anthropic API mode for both SQL generation and judging.
-
-## Running The UI
-
-```bash
+# Streamlit UI
 streamlit run ui/app.py
 ```
 
-The UI supports:
+### Building the M5 benchmark
 
-- model selection between OpenAI and Anthropic
-- dataset and database selection
-- manual question input
-- loading one sample question or all questions from a dataset question JSON file
-- pipeline progress display
-- analytical plan tab
-- retrieved schema tab
-- generated SQL tab
-- execution result tab
-- analytical report tab
-- evaluation cards and metrics dashboard
+```bash
+python scripts/generate_m5_duckdb.py    # raw CSVs -> DuckDB
+python scripts/generate_m5_schema.py    # DuckDB   -> schema JSON
+```
 
-Judged results are loaded from files in `results/` matching `*llm_judge*.json`, `*llm_judged*.json`, `*judge*.json`, or `*judged*.json`.
+---
 
-## Evaluation Artifacts
+## Team
 
-Batch and UI runs write JSON files under `results/`. Raw execution files contain fields such as:
+Built by [@ThejaEadadhala](https://github.com/ThejaEadadhala), [@devanshishah2023-del](https://github.com/devanshishah2023-del), [@navneetkaurbhargav](https://github.com/navneetkaurbhargav), and [@arsh-git777](https://github.com/arsh-git777).
 
-- question
-- gold SQL
-- predicted SQL
-- repaired SQL, when available
-- repair status
-- compiler actions
-- validity
-- exact result match
-- gold and predicted row counts
-- execution time
-- execution error, when present
-
-Judge files add:
-
-- judge model
-- judge mode
-- judge score
-- judge verdict
-- judge reason
-- aggregate summary metrics
-
-## Schema Vector Retrieval
-
-BEAVER databases are large: `dw`, `nova`, and `neutron` contain many tables. Passing the full schema to the LLM can exceed useful context and add irrelevant noise.
-
-NL2Report uses hash-based schema vectors for BEAVER:
-
-1. Table text is built from table names, column names, descriptions, keys, and metadata.
-2. Each table is converted into a fixed-size hash-based vector.
-3. The user question is converted into the same vector space.
-4. Cosine similarity selects the top relevant tables.
-5. Only the selected schema is passed to the model.
-
-This is lightweight, local, and does not require an external embedding service. Future work can make retrieval more generic with column-level retrieval, schema graph traversal, join-path reasoning, and learned embeddings.
-
-## Metrics
-
-The project reports:
-
-- exact result match against gold SQL when available
-- valid SQL rate
-- execution errors
-- row-count comparison
-- LLM judge verdicts: correct, partially correct, incorrect, parse error, or judge error
-- average judge score and correctness percentage
-
-Exact result match is intentionally strict. The LLM judge is used as an additional semantic evaluator when exact comparison is too brittle.
+This is my fork. The upstream repository is [ThejaEadadhala/NL2Report](https://github.com/ThejaEadadhala/NL2Report).
